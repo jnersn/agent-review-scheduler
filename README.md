@@ -224,6 +224,23 @@ order until one produces a report:
 | `api_key_env` | Variable that receives the key (default `ANTHROPIC_API_KEY`) |
 | `unset_env` | Variables removed from the reviewer's environment, for example to make it use a subscription login instead of a key |
 | `label` | Name shown in reports |
+| `profile` | Name passed to the `usage_recorder` (default: the command's name) |
+
+To keep a per-call usage record somewhere else as well (tokens, cache, the
+model, whether it ran on an API key), set `usage_recorder` in the plan to a
+Python file (relative to the plan, `~` expanded) that defines:
+
+```python
+def record_claude_output(path, *, source, role, billing, profile, project, effort): ...
+```
+
+It's called after every attempt of a `claude-json` reviewer and of the triage,
+failed ones included, with the path of the captured stdout. `source` is
+`nightly-review`, `role` is `reviewer` or `triage`, `billing` is `api` when the
+reviewer has an `api_key_command` and `subscription` otherwise, `profile` is the
+reviewer's `profile` key or its command's name, and `project` is the plan's
+name in lower case. A recorder that fails to load or raises is logged to
+`reviewer.err` and never stops the review. `--dry` records nothing.
 
 A reviewer counts as failed when it prints nothing, reports an error, or its
 output starts with a usage or rate limit message. The reviewers' stderr goes

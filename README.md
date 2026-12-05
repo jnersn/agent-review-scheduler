@@ -131,7 +131,15 @@ model, and the report is printed with it; nothing is filed.
 
 The exit code is 1 when a review failed, a report or issue couldn't be
 filed, or a nightly review returned no findings block, so your
-scheduler shows the failure.
+scheduler shows the failure. A bad plan, an unknown review type, or a
+`--type regression` with no regression-reviewed commit recorded yet also
+exit non-zero.
+
+Having nothing to do is not a failure and exits 0, with a line saying why:
+the nightly review already ran that day, another review of the same plan is
+running, or a `--type regression` (any `diff` type) finds no commits since
+the last regression review (`review-next: no unreviewed commits for a
+regression review`). Other requested types still run.
 
 ## The plan
 

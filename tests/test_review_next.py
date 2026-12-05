@@ -176,8 +176,17 @@ class ScopeAndPlan(unittest.TestCase):
         picks, _ = rn.plan(CFG, [], signals(), NOW, AREAS, 2, ["maintainability:ui", "docs-hygiene"])
         self.assertEqual([(p["type"], p["scope"]["key"]) for p in picks], [("maintainability", "ui"), ("docs-hygiene", "app")])
         self.assertEqual(picks[0]["reasons"][0], "requested")
-        with self.assertRaises(SystemExit):
-            rn.plan(CFG, [], signals(), NOW, AREAS, 2, ["regression"])  # nothing to review
+        out = StringIO()
+        with redirect_stdout(out):
+            picks, _ = rn.plan(CFG, [], signals(), NOW, AREAS, 2, ["regression"])  # nothing to review: skipped, not an error
+        self.assertEqual(picks, [])
+        self.assertIn("no unreviewed commits for a regression review", out.getvalue())
+        with redirect_stdout(StringIO()):
+            picks, _ = rn.plan(CFG, [], signals(), NOW, AREAS, 2, ["regression", "docs-hygiene"])
+        self.assertEqual([p["type"] for p in picks], ["docs-hygiene"])
+        with self.assertRaises(SystemExit) as no_base:
+            rn.plan(CFG, [], signals(regression_commits=None), NOW, AREAS, 2, ["regression"])
+        self.assertIn("--record regression", str(no_base.exception.code))
         with self.assertRaises(SystemExit):
             rn.plan(CFG, [], signals(), NOW, AREAS, 2, ["nope"])
 
@@ -490,6 +499,53 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(ledger[0]["counts"], {"critical": 0, "high": 1, "medium": 1, "low": 1})
             self.assertFalse((d / "state" / "worktree" / ".review").exists())
             git("worktree", "remove", "--force", str(d / "state" / "worktree"))
+
+    def test_a_nightly_regression_with_nothing_to_review_exits_0_and_real_errors_do_not(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            repo = d / "repo"
+            git = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)
+            repo.mkdir()
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "t@example.com")
+            git("config", "user.name", "T")
+            (repo / "src").mkdir()
+            (repo / "src" / "a.py").write_text("print(1)\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "one")
+            reviewer = script(d, "reviewer", 'touch "$(dirname "$0")/ran"; echo "0 critical, 0 high, 0 medium, 0 low"\n')
+            plan_dir = d / "plan"
+            plan_dir.mkdir()
+            (plan_dir / "review-plan.json").write_text(json.dumps({
+                "app": "Example", "repo": str(repo), "ref": "main", "app_paths": ["src/"], "state_dir": str(d / "state"),
+                "types": {"regression": {"scope": "diff"}},
+                "reviewers": [{"label": "fake", "command": [reviewer], "output": "text"}]}))
+            nightly = [str(plan_dir), "--nightly", "--type", "regression"]
+
+            # No regression base recorded yet: a setup error, so the exit is non-zero.
+            with self.assertRaises(SystemExit) as err:
+                rn.main(nightly)
+            self.assertNotIn(err.exception.code, (0, None))
+            # A plan that does not exist is an error too.
+            with self.assertRaises(SystemExit) as err:
+                rn.main([str(d / "missing"), "--nightly", "--type", "regression"])
+            self.assertNotIn(err.exception.code, (0, None))
+
+            out = StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(rn.main([str(plan_dir), "--record", "regression"]), 0)
+                code = rn.main(nightly)  # no commits since: nothing to do
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertIn("review-next: no unreviewed commits for a regression review", out.getvalue())
+            self.assertNotIn("Scores:", out.getvalue())
+            self.assertFalse((d / "ran").exists())
+            self.assertEqual([e["mode"] for e in rn.read_ledger(d / "state" / "ledger.jsonl")], ["recorded"])
+
+            # Through the real executable, as launchd runs it.
+            proc = subprocess.run([str(HERE / "review-next"), *nightly], capture_output=True, text=True,
+                                  env={**os.environ, "HOME": str(d)})
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("no unreviewed commits for a regression review", proc.stdout)
 
 
 if __name__ == "__main__":

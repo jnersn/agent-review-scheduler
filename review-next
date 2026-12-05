@@ -384,8 +384,13 @@ def plan(cfg: Dict[str, Any], ledger: List[Entry], sig: Dict[str, Any], now: dt.
             name, _, wanted = item.partition(":")
             if name not in cfg["types"]:
                 raise SystemExit(f"review-next: unknown review type {name!r} (known: {', '.join(cfg['types'])})")
-            if cfg["types"][name]["scope"] == "diff" and not sig["regression_commits"]:
-                raise SystemExit("review-next: no unreviewed commits for a regression review")
+            if cfg["types"][name]["scope"] == "diff":
+                if sig["regression_commits"] is None:
+                    raise SystemExit(f"review-next: no regression-reviewed commit recorded yet (start with --record {name})")
+                if sig["regression_commits"] == 0:
+                    # Nothing to do is not a failure: say so and skip the type, so a scheduled run exits 0.
+                    print("review-next: no unreviewed commits for a regression review")
+                    continue
             chosen.append((name, ["requested"], wanted or None))
     else:
         chosen = [(name, why, None) for s, name, why in scores if s > 0][:count]
@@ -826,6 +831,8 @@ def run(args: argparse.Namespace, cfg: Dict[str, Any], state: Path) -> int:
         return 0
 
     picks, scores = plan(cfg, ledger, sig, now, areas, args.count, args.type)
+    if not picks and args.type and not args.plan:
+        return 0  # every requested type had nothing to review; plan() said why
     if args.plan or not picks:
         print_plan(picks, scores)
         return 0

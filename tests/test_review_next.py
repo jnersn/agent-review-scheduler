@@ -309,6 +309,54 @@ class Reviewers(unittest.TestCase):
             self.assertIn("all reviewers failed", label)
 
 
+class UsageRecorder(unittest.TestCase):
+    RECORDER = (
+        "import json\n"
+        "def record_claude_output(path, **kw):\n"
+        "    with open(LOG, 'a') as f:\n"
+        "        f.write(json.dumps({'text': open(path).read().strip(), **kw}) + '\\n')\n"
+        "    if kw['profile'] == 'boom':\n"
+        "        raise RuntimeError('ledger down')\n")
+
+    def plan(self, d, **extra):
+        log = Path(d) / "calls.jsonl"
+        (Path(d) / "recorder.py").write_text(f"LOG = {str(log)!r}\n" + self.RECORDER)
+        return {"name": "Example", "dir": Path(d), "usage_recorder": "recorder.py", **extra}, log
+
+    def test_every_claude_json_attempt_is_recorded_before_the_next_overwrites_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg, calls = self.plan(d)
+            limit = script(d, "limit", 'echo \'{"is_error": true, "result": "You have hit your limit"}\'\n')
+            ok = script(d, "claude-review", 'echo \'{"result": "Report", "total_cost_usd": 1, "num_turns": 2}\'\n')
+            text = script(d, "text-agent", "echo Report\n")
+            reviewers = [{"label": "credits", "command": [limit], "output": "claude-json", "api_key_command": ["echo", "k"]},
+                         {"label": "plain", "command": [ok], "output": "claude-json"},
+                         {"label": "text", "command": [text]}]
+            record = rn.usage_recorder(cfg, "triage", "low", Path(d) / "err")
+            report, label, _ = rn.run_reviewer("b", Path(d), Path(d) / "out.json", "m", "low", reviewers, Path(d) / "err", record)
+            self.assertEqual((report, label), ("Report", "plain"))
+            rows = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertEqual([(r["text"][:13], r["billing"], r["profile"]) for r in rows],
+                             [('{"is_error": ', "api", "limit"), ('{"result": "R', "subscription", "claude-review")])
+            self.assertEqual({(r["source"], r["role"], r["project"], r["effort"]) for r in rows},
+                             {("nightly-review", "triage", "example", "low")})
+
+    def test_recording_never_stops_a_review(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg, _ = self.plan(d)
+            ok = script(d, "ok", 'echo \'{"result": "Report"}\'\n')
+            record = rn.usage_recorder(cfg, "reviewer", "medium", Path(d) / "err")
+            reviewers = [{"command": [ok], "output": "claude-json", "profile": "boom"}]
+            report, _, _ = rn.run_reviewer("b", Path(d), Path(d) / "o", "m", "e", reviewers, Path(d) / "err", record)
+            self.assertEqual(report, "Report")
+            self.assertIn("usage of o not recorded: ledger down", (Path(d) / "err").read_text())
+
+            cfg["usage_recorder"] = "missing.py"
+            self.assertIsNone(rn.usage_recorder(cfg, "reviewer", "medium", Path(d) / "err"))
+            self.assertIn("missing.py not loaded", (Path(d) / "err").read_text())
+            self.assertIsNone(rn.usage_recorder({"name": "x", "dir": Path(d)}, "reviewer", "medium", Path(d) / "err"))
+
+
 class Issues(unittest.TestCase):
     def test_issue_commands_follow_the_json_contract(self):
         with tempfile.TemporaryDirectory() as d:

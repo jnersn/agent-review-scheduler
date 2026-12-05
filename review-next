@@ -31,13 +31,14 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import fcntl
+import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 VERSION = "0.2.0"
 HERE = Path(__file__).resolve().parent
@@ -569,9 +570,46 @@ def reviewer_env(reviewer: Dict[str, Any]) -> Optional[Dict[str, str]]:
     return env
 
 
+Recorder = Callable[[Path, Dict[str, Any]], None]
+
+
+def usage_recorder(cfg: Dict[str, Any], role: str, effort: str, log: Path) -> Optional[Recorder]:
+    """A function that hands each claude-json reviewer output to the plan's `usage_recorder` module, or None.
+
+    The module is a Python file with `record_claude_output(path, *, source, role, billing, profile, project,
+    effort)`. Recording is best effort: a missing module or an error in it never stops a review."""
+    value = cfg.get("usage_recorder")
+    if not value:
+        return None
+    path = plan_path(cfg, value)
+    try:
+        spec = importlib.util.spec_from_file_location("review_next_usage_recorder", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        record = module.record_claude_output
+    except Exception as e:  # noqa: BLE001 - any failure only turns recording off
+        with log.open("a") as err:
+            err.write(f"{dt.datetime.now().isoformat(timespec='seconds')} usage_recorder {path} not loaded: {e}\n")
+        return None
+
+    def recorder(out: Path, reviewer: Dict[str, Any]) -> None:
+        if reviewer.get("output") != "claude-json":
+            return
+        try:
+            record(out, source="nightly-review", role=role,
+                   billing="api" if reviewer.get("api_key_command") else "subscription",
+                   profile=reviewer.get("profile") or Path(reviewer["command"][0]).name,
+                   project=cfg["name"].lower(), effort=effort)
+        except Exception as e:  # noqa: BLE001
+            with log.open("a") as err:
+                err.write(f"{dt.datetime.now().isoformat(timespec='seconds')} usage of {out.name} not recorded: {e}\n")
+    return recorder
+
+
 def run_reviewer(text: str, wt: Path, out: Path, model: str, effort: str, reviewers: List[Dict[str, Any]],
-                 log: Path) -> Tuple[Optional[str], str, Dict[str, Any]]:
-    """Each reviewer in turn until one produces a report: (report, label of the reviewer used, usage)."""
+                 log: Path, record: Optional[Recorder] = None) -> Tuple[Optional[str], str, Dict[str, Any]]:
+    """Each reviewer in turn until one produces a report: (report, label of the reviewer used, usage).
+    `record`, when given, sees every attempt's output before the next reviewer overwrites it."""
     values = {"{model}": model, "{effort}": effort, "{prompt}": text}
     for reviewer in reviewers:
         label = reviewer.get("label", reviewer["command"][0])
@@ -583,6 +621,8 @@ def run_reviewer(text: str, wt: Path, out: Path, model: str, effort: str, review
         cmd = [values.get(a, a) for a in reviewer["command"]]
         with out.open("w") as f, log.open("a") as err:
             subprocess.run(cmd, cwd=wt, env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=err)
+        if record:
+            record(out, reviewer)
         report, usage = reviewer_result(out, reviewer.get("output", "text"))
         if report:
             return report, label, usage
@@ -652,7 +692,8 @@ def file_issue(cfg: Dict[str, Any], title: str, body: str, request_id: str,
 # ---------------------------------------------------------------- nightly triage
 
 def triage(cands: List[Dict[str, Any]], cfg: Dict[str, Any], head: str, wt: Path, state: Path, types_dir: Path,
-           model: str, effort: str, reviewers: List[Dict[str, Any]], log: Path) -> Tuple[Optional[Dict[str, Dict[str, Any]]], str]:
+           model: str, effort: str, reviewers: List[Dict[str, Any]], log: Path,
+           record: Optional[Recorder] = None) -> Tuple[Optional[Dict[str, Dict[str, Any]]], str]:
     """({finding id: {decision, issue, reason}} or None when triage failed, a line on who ran it and its cost)."""
     d = wt / ".review"
     rules = types_dir / "triage.md" if (types_dir / "triage.md").exists() else HERE / "review-types" / "triage.md"
@@ -668,7 +709,7 @@ def triage(cands: List[Dict[str, Any]], cfg: Dict[str, Any], head: str, wt: Path
         f"{app} issue (open and closed) is in `.review/known-issues.md` as \"#N [state] title\". Ignore the rest of `.review/`.",
         "Work in few turns: each turn, issue all the file reads and searches you already know you need, not one at a "
         "time. Aim to finish within about 30 turns."])
-    reply, label, usage = run_reviewer(text, wt, state / "out-triage.json", model, effort, reviewers, log)
+    reply, label, usage = run_reviewer(text, wt, state / "out-triage.json", model, effort, reviewers, log, record)
     who = f"{label}, {model} at {effort} effort" + (f", ${usage['cost_usd']:.2f}" if usage.get("cost_usd") is not None else "")
     data, _ = last_json_block(reply or "")
     raw = data.get("decisions") if isinstance(data, dict) else None
@@ -799,9 +840,10 @@ def run(args: argparse.Namespace, cfg: Dict[str, Any], state: Path) -> int:
     wt = prepare_worktree(cfg, state, sig["head"])
     notes = write_inputs(wt, picks, types_dir, cfg, sig)
     stamp = now.astimezone().strftime("%Y-%m-%d-%H%M")
+    record = None if args.dry else usage_recorder(cfg, "reviewer", effort, log)
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(picks)) as pool:
         futures = [pool.submit(run_reviewer, brief(p, cfg, sig["head"], notes), wt, state / f"out-{n}.json",
-                               model, effort, reviewers, log)
+                               model, effort, reviewers, log, record)
                    for n, p in enumerate(picks, 1)]
         results = [f.result() for f in futures]
 
@@ -815,10 +857,11 @@ def run(args: argparse.Namespace, cfg: Dict[str, Any], state: Path) -> int:
         cands = [f for f in findings if not needs_triage(f)]
         decisions: Optional[Dict[str, Dict[str, Any]]] = {}
         if cands:
+            triage_effort = cfg.get("dry_effort", "low") if args.dry else cfg.get("triage_effort", "low")
             decisions, triage_who = triage(cands, cfg, sig["head"], wt, state, types_dir,
                                            cfg.get("dry_model", "haiku") if args.dry else cfg.get("triage_model", model),
-                                           cfg.get("dry_effort", "low") if args.dry else cfg.get("triage_effort", "low"),
-                                           reviewers, log)
+                                           triage_effort, reviewers, log,
+                                           None if args.dry else usage_recorder(cfg, "triage", triage_effort, log))
         decide(findings, decisions, int(cfg.get("max_issues", MAX_NIGHTLY_ISSUES)))
     git(wt, "clean", "-fdq")
 

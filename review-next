@@ -654,14 +654,22 @@ def section(n: int, p: Dict[str, Any], report: Optional[str]) -> str:
     return (head + "\n\n" + prose + body + "\n\n" + ", ".join(f"{c[s]} {s}" for s in SEVERITIES) + ".").strip()
 
 
-def fit_body(intro: str, sections: List[str], footer: str, report: Path, limit: int = ISSUE_BODY_LIMIT) -> str:
-    """The issue body, with the sections cut at the end when the whole would exceed the tracker's size limit."""
-    body = "\n\n".join([intro, *sections, footer])
-    if len(body) <= limit:
-        return body
-    note = f"\n\n*(Cut to fit the issue size limit; the full report is `{report}`.)*"
-    room = limit - len(intro) - len(footer) - len(note) - 4
-    return "\n\n".join([intro, "\n\n".join(sections)[:max(room, 0)].rstrip() + note, footer])
+def source_notes(cfg: Dict[str, Any]) -> bool:
+    """Whether issues say where they come from: the reviewer, the triage reason and the report's path on this machine."""
+    return (cfg.get("issues") or {}).get("source_notes", True) is not False
+
+
+def fit_body(intro: str, sections: List[str], footer: str, report: Optional[Path], limit: int = ISSUE_BODY_LIMIT) -> str:
+    """The issue body, with the sections cut at the end when the whole would exceed the tracker's size limit.
+    An empty intro or footer is left out, and without `report` the note about the cut names no file."""
+    def join(text: str) -> str:
+        return "\n\n".join(part for part in (intro, text, footer) if part)
+    text = "\n\n".join(sections)
+    if len(join(text)) <= limit:
+        return join(text)
+    note = "\n\n*(Cut to fit the issue size limit" + (f"; the full report is `{report}`" if report else "") + ".)*"
+    room = limit - len(join(note))
+    return join(text[:max(room, 0)].rstrip() + note)
 
 
 def file_issue(cfg: Dict[str, Any], title: str, body: str, request_id: str,
@@ -746,6 +754,9 @@ def decide(findings: List[Dict[str, Any]], decisions: Optional[Dict[str, Dict[st
 
 def finding_issue_body(f: Dict[str, Any], p: Dict[str, Any], cfg: Dict[str, Any], head: str, today: str,
                        report: Path, limit: int) -> str:
+    if not source_notes(cfg):
+        own = (cfg.get("issue_footer") or "").strip()
+        return fit_body("", [finding_md(f)], "---\n" + own if own else "", None, limit)
     footer = ("---\n" + f"Found by the nightly {TITLES.get(p['type'], p['type']).lower()} of {cfg['app']} "
               f"({p['scope']['title']}) at `{head[:8]}` on {today}, finding {f['id']}. Triage: {f['reason']} "
               f"Full report: `{report}`." + (" " + cfg["issue_footer"].strip() if cfg.get("issue_footer") else ""))
@@ -926,7 +937,10 @@ def run(args: argparse.Namespace, cfg: Dict[str, Any], state: Path) -> int:
                 delivered[i] = "print"
             else:
                 title = f"Review {today}: {TITLES.get(p['type'], p['type'])} ({p['scope']['title']})"
-                ref, where = file_issue(cfg, title, fit_body(intro, [sec], footer, report, limit),
+                own = (cfg.get("issue_footer") or "").strip()
+                body = (fit_body(intro, [sec], footer, report, limit) if source_notes(cfg)
+                        else fit_body("", [sec], "---\n" + own if own else "", None, limit))
+                ref, where = file_issue(cfg, title, body,
                                         f"{cfg['name']}-review-{stamp}-{p['type']}-{re.sub(r'[^a-z0-9]+', '-', p['scope']['key'].lower())}",
                                         sig["issues"])
                 print(f"\n## {i + 1}. {TITLES.get(p['type'], p['type'])}: {p['scope']['title']}\nChosen because: {'; '.join(p['reasons'])}.\nFiled: {where}")

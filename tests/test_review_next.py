@@ -250,6 +250,28 @@ class Reports(unittest.TestCase):
         self.assertIn("`/state/r.md`", body)
         self.assertTrue(body.endswith("\n\nfooter"))
 
+    def test_without_source_notes_an_issue_says_nothing_about_its_origin(self):
+        f = {"id": "1.2", "title": "Real bug", "severity": "medium", "confidence": "CONFIRMED", "body": "Scenario.",
+             "reason": "Confirmed by triage."}
+        p = {"type": "maintainability", "scope": {"title": "Source"}}
+        args = (p, {"app": "Example", "issues": {"source_notes": False}}, "a" * 40, "2026-01-01", Path("/Users/me/r.md"))
+        self.assertEqual(rn.finding_issue_body(f, *args, 1000), rn.finding_md(f))
+        args[1]["issue_footer"] = "Ours."
+        self.assertEqual(rn.finding_issue_body(f, *args, 1000), rn.finding_md(f) + "\n\n---\nOurs.")
+        f["body"] = "x" * 500
+        cut = rn.finding_issue_body(f, *args, 300)
+        self.assertLessEqual(len(cut), 300)
+        self.assertIn("Cut to fit the issue size limit.", cut)
+        self.assertNotIn("/Users/me", cut)
+        args[1]["issues"] = {}
+        self.assertIn("Full report: `/Users/me/r.md`", rn.finding_issue_body(f, *args, 1000))
+
+    def test_a_whole_review_filed_without_source_notes_names_no_reviewer_or_report(self):
+        body = rn.fit_body("", ["x" * 500], "", None, limit=200)
+        self.assertLessEqual(len(body), 200)
+        self.assertTrue(body.startswith("xxx"))
+        self.assertTrue(body.endswith("*(Cut to fit the issue size limit.)*"))
+
 
 class Plans(unittest.TestCase):
     def test_plan_found_by_file_directory_or_name(self):

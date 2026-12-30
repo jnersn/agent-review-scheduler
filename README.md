@@ -124,6 +124,7 @@ as JSON (see `common.md`), and every finding goes through three steps:
 
 Each issue's title is the finding's title, its body is the finding, and its
 footer names the review, the commit, the triage reason and the report file.
+For a public repository, turn that off with `issues.source_notes` (see below).
 Labels are `issues.labels` plus `issues.severity_labels[severity]`. The
 ledger records the filed issues, and those issues don't count as
 `issue_keywords` signals. With `--dry` the triage runs too, on the cheap
@@ -262,6 +263,12 @@ to `reviewer.err` in the state directory.
 ```
 
 `severity_labels` adds labels to nightly finding issues by severity.
+
+`source_notes` (default `true`) says in each issue where it comes from: the
+reviewer, the triage reason and the path of the report on your machine, which
+usually includes your user name. Set it to `false` when the issues are public.
+The report in the state directory still has all of it, and `issue_footer` is
+still added.
 
 By default issues go to GitHub through `gh`. Existing issues, open and
 closed, are passed to the reviewer as known issues, so it doesn't report
